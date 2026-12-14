@@ -22,6 +22,8 @@ type (
 
 		logger log.Logger
 
+		publish func(cx context.Context, data interface{}) error
+
 		buffer []interface{}
 
 		mu sync.Mutex
@@ -47,66 +49,62 @@ func (bw *bufferedWriter) Write(cx context.Context, data interface{}) (err error
 func (bw *bufferedWriter) Producer(
 	periodicity time.Duration,
 	done <-chan struct{},
-) (<-chan interface{}, chan error) {
-	// create channel for generating data
+) <-chan interface{} {
 	var (
 		datas  = make(chan interface{})
-		errch  = make(chan error)
 		ticker = time.NewTicker(periodicity)
 	)
 
 	go func() {
+		defer ticker.Stop()
+		defer close(datas)
 		for {
 			select {
 			case <-ticker.C:
-				// perform operation of reading the buffer
-				// and writing the data from buffer in channel
 				bw.mu.Lock()
-				newBuffer := make([]interface{}, len(bw.buffer))
-				copy(newBuffer, bw.buffer)
+				newBuffer := bw.buffer
 				bw.buffer = nil
 				bw.mu.Unlock() // release lock as soon as possible
 
-				// iterate over newBuffer and emit on channel
 				for _, data := range newBuffer {
-					datas <- data
+					select {
+					case datas <- data:
+					case <-done:
+						return
+					}
 				}
-			case err := <-errch:
-				// error recieved from worker
-				bw.logger.Error(
-					"Got error from Worker:",
-					log.String("error", err.Error()),
-					log.Error(err),
-				)
 			case <-done:
-				close(datas)
-				close(errch)
 				return
 			}
 		}
 	}()
-	return datas, errch
+	return datas
 }
 
-// Buffered Writer
+// Worker publishes events from datas. Errors are logged here: reporting them
+// back to the Producer, which is busy sending on datas, used to block every
+// worker once `parallelism` publishes failed in one flush.
 func (bw *bufferedWriter) Worker(
 	done <-chan struct{},
 	datas <-chan interface{},
-	errch chan<- error,
 ) {
 	go func() {
 		for {
 			select {
-			case data := <-datas:
-				cx := context.Background()
-				err := bw.Publish(cx, bw.subject, data)
-				if err != nil {
-					errch <- err
+			case data, ok := <-datas:
+				if !ok {
+					return
+				}
+				if err := bw.publish(context.Background(), data); err != nil {
+					bw.logger.Error(
+						"Got error from Worker:",
+						log.String("error", err.Error()),
+						log.Error(err),
+					)
 				}
 			case <-done:
 				return
 			}
-
 		}
 	}()
 }
@@ -119,23 +117,25 @@ func newBufferedWriter(
 	nn *natsNotifier,
 ) writer {
 
-	done := make(chan struct{})
-	// start producer
 	bw := &bufferedWriter{
 		natsNotifier: nn,
 		logger:       logger,
 		buffer:       make([]interface{}, 0),
 	}
-
-	datach, errch := bw.Producer(periodicity, done)
-
-	for i := 0; i < parallelism; i++ {
-		go func() {
-			bw.Worker(done, datach, errch)
-		}()
+	bw.publish = func(cx context.Context, data interface{}) error {
+		return nn.Publish(cx, nn.subject, data)
 	}
-
+	bw.start(parallelism, periodicity, make(chan struct{}))
 	return bw
+}
+
+func (bw *bufferedWriter) start(
+	parallelism int, periodicity time.Duration, done <-chan struct{},
+) {
+	datach := bw.Producer(periodicity, done)
+	for i := 0; i < parallelism; i++ {
+		bw.Worker(done, datach)
+	}
 }
 
 type (
